@@ -511,6 +511,7 @@ def serve_case_audio(filepath):
 
 
 @app.route("/health")
+@limiter.exempt
 def health():
     return {"status": "healthy"}, 200
 
