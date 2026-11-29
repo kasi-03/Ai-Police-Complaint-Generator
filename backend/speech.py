@@ -1,6 +1,7 @@
 import os
 import tempfile
 import logging
+import time
 from pathlib import Path
 
 import speech_recognition as sr
@@ -9,6 +10,8 @@ from pydub import AudioSegment
 logger = logging.getLogger(__name__)
 
 MAX_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MB cap
+# Timeout for Google Speech Recognition API call (seconds)
+GOOGLE_SPEECH_TIMEOUT = 30
 
 # MIME/extension -> pydub format mapping for common browser-recorded formats
 FORMAT_BY_EXTENSION = {
@@ -118,21 +121,27 @@ def speech_to_text(audio_path: str) -> str:
 
     # 2. Convert non-WAV audio to verified PCM WAV
     if Path(audio_path).suffix.lower() != ".wav":
+        stage_start = time.time()
         try:
             wav_path = _convert_to_pcm_wav(audio_path)
             converted = True
+            logger.info(f"Audio conversion completed: duration={time.time() - stage_start:.2f}s")
         except (ValueError, RuntimeError) as exc:
             logger.error("Audio conversion failed for %s: %s", audio_path, exc)
             return f"Audio processing failed: {exc}"
 
     # 3. Run speech recognition on the verified WAV
+    stage_start = time.time()
     try:
         with sr.AudioFile(wav_path) as source:
             recognizer.adjust_for_ambient_noise(source, duration=0.5)
             audio_data = recognizer.record(source)
 
-        text = recognizer.recognize_google(audio_data, language="te-IN")
+        # Use timeout for Google Speech Recognition
+        text = recognizer.recognize_google(audio_data, language="te-IN", request_timeout=GOOGLE_SPEECH_TIMEOUT)
+        logger.info(f"Google Speech Recognition completed: duration={time.time() - stage_start:.2f}s, chars={len(text)}")
     except sr.UnknownValueError:
+        logger.warning("Speech could not be understood")
         text = "Speech could not be understood"
     except sr.RequestError as exc:
         logger.error("Google Speech Recognition request error: %s", exc)

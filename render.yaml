@@ -2,12 +2,21 @@
 # 1. Push to GitHub
 # 2. Connect at https://dashboard.render.com/blueprints
 # 3. Add GROQ_API_KEY as secret
+#
+# PERSISTENT DISK CONFIGURATION:
+# - Requires paid plan (Starter or higher) for persistent disks
+# - Free tier does NOT support persistent disks
+# - Disk provides 1GB at /var/data for database, audio, and PDF storage
+# - SINGLE-INSTANCE LIMITATION: Render persistent disks can only be attached
+#   to ONE web service instance. If you scale to multiple instances,
+#   each will have its own separate disk with different data.
+#   For multi-instance deployments, use external PostgreSQL + object storage instead.
 
 services:
   # Main web service
   - type: web
     name: csp-police-complaint
-    plan: free
+    plan: starter  # Changed from free to starter for persistent disk support
     runtime: docker
     dockerfilePath: ./Dockerfile
     envVars:
@@ -27,10 +36,20 @@ services:
           type: redis
           name: csp-redis
           property: connectionString
+      - key: DATABASE_PATH
+        value: "/var/data/complaints.db"
+      - key: UPLOAD_FOLDER
+        value: "/var/data/audio"
+      - key: CASE_RECORDS_DIR
+        value: "/var/data/case_records"
+      - key: GENERATED_DIR
+        value: "/var/data/generated"
     autoDeploy: true
     healthCheckPath: /health
-    # disk: removed for free tier (requires paid plan)
-    # case_records will use ephemeral storage
+    disk:
+      name: csp-data
+      mountPath: /var/data
+      sizeGB: 1
 
   # Redis instance
   - type: redis

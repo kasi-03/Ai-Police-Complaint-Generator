@@ -1,20 +1,37 @@
 import os
 import time
+import logging
 from dotenv import load_dotenv
-from groq import Groq
+from groq import Groq, APIError, AuthenticationError, NotFoundError, RateLimitError, APIConnectionError, APITimeoutError
 
 # Load environment variables
 load_dotenv()
 
-MODELS = [
-    "llama-3.3-70b-versatile",
-    "openai/gpt-oss-120b",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "openai/gpt-oss-20b"
-]
+# PRIMARY MODEL: Currently supported for free/developer-tier users (as of Aug 2026)
+# FALLBACK MODEL: One verified fallback (only used if primary fails)
+PRIMARY_MODEL = "openai/gpt-oss-120b"
+FALLBACK_MODEL = "openai/gpt-oss-20b"
+MODELS = [PRIMARY_MODEL, FALLBACK_MODEL]
 
+# Per-request timeouts (seconds)
+CONNECT_TIMEOUT = 10.0
+READ_TIMEOUT = 30.0
+
+# Overall deadline for entire complaint processing pipeline (seconds)
+# Must stay safely below Gunicorn's 180s timeout
+OVERALL_DEADLINE = 150.0
 
 _client = None
+logger = logging.getLogger(__name__)
+
+
+# Permanent errors that should NOT be retried and NOT fallen back from
+# 401 AuthenticationError: Invalid API key - stops immediately
+PERMANENT_ERRORS = (AuthenticationError,)
+# Model not found (404): Should NOT retry the same model, but CAN fall back to next model
+MODEL_NOT_FOUND_ERRORS = (NotFoundError,)
+# Transient errors that CAN be retried/fallen back from
+TRANSIENT_ERRORS = (RateLimitError, APIConnectionError, APITimeoutError, APIError)
 
 
 def _get_client():
@@ -28,60 +45,118 @@ def _get_client():
     return _client
 
 
-def call_llm(prompt, max_attempts=3, timeout=10):
+def _is_retryable_error(error: Exception) -> bool:
+    """Determine if an error is retryable (transient) or permanent."""
+    if isinstance(error, PERMANENT_ERRORS):
+        # 401: Stop immediately - do not retry, do not fallback
+        return False
+    if isinstance(error, MODEL_NOT_FOUND_ERRORS):
+        # 404 model_not_found: Don't retry this model, but allow fallback to next model
+        return True
+    if isinstance(error, TRANSIENT_ERRORS):
+        return True
+    # For unknown errors, be conservative and allow retry/fallback
+    return True
+
+
+def _check_deadline(deadline: float, operation: str) -> None:
+    """Raise TimeoutError if overall deadline has been exceeded."""
+    if time.time() > deadline:
+        raise TimeoutError(f"Overall processing deadline exceeded during {operation}")
+
+
+def call_llm(prompt, max_attempts=1, timeout=30, deadline=None):
     """Generate text from an LLM with bounded retries and per-request timeouts.
 
-    Keeps fallback across models, but avoids hammering every model sequentially:
-    preferred models are tried first, each attempt has a short per-request
-    timeout, and transient failures get bounded exponential backoff.
+    Uses ONE primary model with at most ONE fallback model.
+    - max_attempts=1: Only one attempt per model (no retries on same model)
+    - 401 AuthenticationError: Stops immediately, no retry, no fallback
+    - 404 NotFoundError (model_not_found): Does not retry same model, attempts fallback
+    - Transient errors (rate_limit, connection, timeout): Attempt fallback once
+    - Overall deadline enforced for entire complaint pipeline
+    - Per-request timeout is min(configured_timeout, remaining_deadline)
     """
+    import time as time_module
     last_error = None
+    start_time = time_module.time()
 
-    # Pre-filter models: try the best-performing model first
-    # (llama-3.3-70b-versatile is typically strongest for Telugu)
-    preferred_models = [
-        "llama-3.3-70b-versatile",
-        "openai/gpt-oss-120b",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "openai/gpt-oss-20b"
-    ]
+    for model_idx, model in enumerate(MODELS):
+        # Check overall deadline before each model attempt
+        if deadline:
+            _check_deadline(deadline, f"model {model}")
 
-    # Avoid repeating models already in preferred list
-    candidate_models = [m for m in MODELS if m in preferred_models] + [m for m in MODELS if m not in preferred_models]
+        # Calculate remaining time and use it as request timeout cap
+        if deadline:
+            remaining = deadline - time_module.time()
+            if remaining <= 0:
+                raise TimeoutError(f"Overall processing deadline exceeded before model {model}")
+            # Use the smaller of configured timeout and remaining deadline
+            # Add small buffer (1s) for request overhead
+            effective_timeout = min(timeout, max(1.0, remaining - 1.0))
+        else:
+            effective_timeout = timeout
 
-    for attempt in range(max_attempts):
-        for model in candidate_models:
-            try:
-                response = _get_client().chat.completions.create(
-                    model=model,
-                    temperature=0.2,
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": prompt
-                        }
-                    ],
-                    timeout=timeout
-                )
+        model_start = time_module.time()
+        try:
+            response = _get_client().chat.completions.create(
+                model=model,
+                temperature=0.2,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                timeout=effective_timeout
+            )
 
-                output = response.choices[0].message.content
-                return clean_ai_output(output)
+            output = response.choices[0].message.content
+            elapsed = time_module.time() - model_start
+            total_elapsed = time_module.time() - start_time
+            logger.info(f"Groq API success: model={model}, duration={elapsed:.2f}s, total={total_elapsed:.2f}s")
+            return clean_ai_output(output)
 
-            except Exception as e:
-                print(f"{model} failed (attempt {attempt + 1}): {e}")
-                last_error = e
-                if attempt < max_attempts - 1:
-                    time.sleep(1)
+        except Exception as e:
+            elapsed = time_module.time() - model_start
+            total_elapsed = time_module.time() - start_time
+            logger.warning(f"Groq API failed: model={model}, duration={elapsed:.2f}s, total={total_elapsed:.2f}s, error={type(e).__name__}: {e}")
+            last_error = e
+
+            # Check error type for proper handling
+            if isinstance(e, PERMANENT_ERRORS):
+                # 401 AuthenticationError: Stop immediately - no retry, no fallback
+                logger.error(f"Permanent error (401) for model {model}, stopping immediately: {type(e).__name__}: {e}")
+                raise e
+            elif isinstance(e, MODEL_NOT_FOUND_ERRORS):
+                # 404 model_not_found: Don't retry this model, but attempt fallback
+                logger.warning(f"Model not found (404) for {model}, attempting fallback to next model: {e}")
+                if model_idx == len(MODELS) - 1:
+                    # No more models to try
+                    total_elapsed = time_module.time() - start_time
+                    logger.error(f"Groq API exhausted all models: total_duration={total_elapsed:.2f}s, last_error={last_error}")
+                    raise last_error
                 continue
+            elif not _is_retryable_error(e):
+                # Other non-retryable errors (shouldn't happen with current classification)
+                logger.error(f"Non-retryable error for model {model}, stopping: {type(e).__name__}: {e}")
+                raise e
 
-        # If we've exhausted attempts without success, raise the last error
-        if attempt == max_attempts - 1:
-            raise last_error
+            # Transient errors: try fallback model
+            if model_idx == len(MODELS) - 1:
+                total_elapsed = time_module.time() - start_time
+                logger.error(f"Groq API exhausted all models: total_duration={total_elapsed:.2f}s, last_error={last_error}")
+                raise last_error
 
+            # Continue to fallback model (no retry on same model)
+            continue
+
+    # Should not reach here, but safety fallback
+    total_elapsed = time_module.time() - start_time
+    logger.error(f"Groq API exhausted all attempts: total_duration={total_elapsed:.2f}s")
     raise last_error
 
 
-def clean_speech(text):
+def clean_speech(text, deadline=None):
     prompt = f"""
 You are an expert Telugu language assistant.
 
@@ -112,10 +187,10 @@ Speech:
 
 {text}
 """
-    return call_llm(prompt)
+    return call_llm(prompt, deadline=deadline)
 
 
-def generate_complaint(text, complainant_name):
+def generate_complaint(text, complainant_name, deadline=None):
 
     prompt = f"""
 You are an experienced Police Complaint Drafting Assistant working in an Indian Police Station.
@@ -186,10 +261,10 @@ Speech:
 
 {text}
 """
-    return call_llm(prompt)
+    return call_llm(prompt, deadline=deadline)
 
 
-def translate_to_english(text, english_name):
+def translate_to_english(text, english_name, deadline=None):
 
     prompt = f"""
 You are an experienced police complaint writer.
@@ -239,10 +314,10 @@ Telugu Complaint:
 {text}
 """
 
-    return call_llm(prompt)
+    return call_llm(prompt, deadline=deadline)
 
 
-def english_to_telugu(text):
+def english_to_telugu(text, deadline=None):
 
     prompt = f"""
 Convert the following English text into Telugu script.
@@ -261,10 +336,10 @@ Return only Telugu text.
 {text}
 """
 
-    return call_llm(prompt)
+    return call_llm(prompt, deadline=deadline)
 
 
-def generate_subject(text):
+def generate_subject(text, deadline=None):
 
     prompt = f"""
 You are an experienced police complaint classifier.
@@ -332,10 +407,10 @@ Complaint:
 {text}
 """
 
-    return call_llm(prompt)
+    return call_llm(prompt, deadline=deadline)
 
 
-def translate_subject(subject):
+def translate_subject(subject, deadline=None):
 
     prompt = f"""
 Translate the following Telugu police complaint subject into short professional English.
@@ -371,7 +446,7 @@ Subject:
 {subject}
 """
 
-    return call_llm(prompt)
+    return call_llm(prompt, deadline=deadline)
 
 
 import re

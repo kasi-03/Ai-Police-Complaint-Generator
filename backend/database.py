@@ -2,6 +2,7 @@ import sqlite3
 import json
 import os
 import redis
+from timeutils import today_ist_str, month_ist_str
 
 # Redis connection for caching
 redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -177,7 +178,6 @@ def get_statistics():
         if cached:
             return json.loads(cached)
 
-    from datetime import datetime
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -185,15 +185,15 @@ def get_statistics():
     cursor.execute("SELECT COUNT(*) FROM complaints")
     total_cases = cursor.fetchone()[0]
 
-    today = datetime.now().strftime("%d-%m-%Y")
-    # Today's complaints
+    # Use IST timezone for date filtering
+    today = today_ist_str()
     cursor.execute(
         "SELECT COUNT(*) FROM complaints WHERE registered_on LIKE ?",
         (f"{today}%",)
     )
     today_cases = cursor.fetchone()[0]
 
-    current_month = datetime.now().strftime("%m-%Y")
+    current_month = month_ist_str()
     cursor.execute(
         "SELECT COUNT(*) FROM complaints WHERE registered_on LIKE ?",
         (f"%-{current_month}%",)

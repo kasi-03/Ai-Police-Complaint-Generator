@@ -10,9 +10,16 @@ from pathlib import Path
 import mimetypes
 import shutil
 
-from datetime import datetime
-
 from flask import redirect, url_for
+
+from timeutils import (
+    now_ist,
+    registered_on_now,
+    today_ist_str,
+    month_ist_str,
+    display_date_now,
+    display_date_from_stored,
+)
 
 from ai_generator import (
     generate_complaint,
@@ -20,10 +27,13 @@ from ai_generator import (
     generate_subject,
     english_to_telugu,
     translate_subject,
-    clean_speech
+    clean_speech,
+    OVERALL_DEADLINE
 )
 
 from speech import speech_to_text
+
+import logging
 
 from flask import send_file
 from flask import send_from_directory
@@ -66,6 +76,7 @@ app.config['SECRET_KEY'] = os.getenv("SECRET_KEY", "dev-secret-key-change-in-pro
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB max upload
 
 # Configurable storage locations (override via env vars in production)
+# All paths default to project-local but can be overridden for persistent disks
 app.config['UPLOAD_FOLDER'] = os.getenv("UPLOAD_FOLDER", str(PROJECT_ROOT / "audio"))
 CASE_RECORDS_DIR = Path(os.getenv("CASE_RECORDS_DIR", str(PROJECT_ROOT / "case_records")))
 GENERATED_DIR = Path(os.getenv("GENERATED_DIR", str(PROJECT_ROOT / "generated")))
@@ -209,28 +220,65 @@ def process():
     case_id = request.form.get("complaint_id", "").strip()
     case_folder_name = request.form.get("case_name", "").strip()
     if case_id and case_folder_name:
-        case_folder = Path("case_records", case_folder_name.split("_")[0], case_folder_name.split("_")[-1])
+        case_folder = CASE_RECORDS_DIR / case_folder_name.split("_")[0] / case_folder_name.split("_")[-1]
         if case_folder.exists():
             return render_template("error.html", message="Complaint already submitted for this case."), 400
 
     path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
     audio.save(path)
 
-    registered_on = datetime.now().strftime("%d-%m-%Y %I:%M %p")
+    # Use IST timezone for complaint timestamp
+    registered_on = registered_on_now()
+    logger = logging.getLogger(__name__)
+    logger.info(f"Starting complaint processing: complainant={complainant_name}")
 
     try:
-        text = speech_to_text(path)
-        print(f"Speech to text result: {text}")
-        cleaned_text = clean_speech(text)
-        print(f"Cleaned text: {cleaned_text}")
-        complaint = generate_complaint(cleaned_text, complainant_name_telugu)
-        print(f"Complaint generated: {complaint[:100]}...")
-        english = translate_to_english(complaint, complainant_name)
-        print(f"English translation: {english[:100]}...")
-        subject = generate_subject(complaint)
-        english_subject = translate_subject(subject)
-        print(f"Subject: {subject}")
+        import time as time_module
+        # Set overall deadline for COMPLETE /process request
+        # Includes: audio conversion, speech recognition, all 5 AI operations, DB save, case folder creation, response
+        # Gunicorn timeout is 180s; leave 30s buffer for DB, file ops, response rendering
+        OVERALL_PROCESS_DEADLINE = 150.0
+        overall_deadline = time_module.time() + OVERALL_PROCESS_DEADLINE
+        logger.info(f"Overall processing deadline: {OVERALL_PROCESS_DEADLINE}s (covers audio+speech+AI+DB+response)")
 
+        stage_start = time_module.time()
+        text = speech_to_text(path)
+        logger.info(f"Speech to text completed: duration={time_module.time() - stage_start:.2f}s, chars={len(text)}")
+
+        # If speech recognition failed or returned error, do not continue
+        error_indicators = [
+            "Audio file not found",
+            "Audio file is empty",
+            "Audio processing failed",
+            "Speech could not be understood",
+            "Speech recognition service error",
+            "Speech recognition error"
+        ]
+        if any(indicator in text for indicator in error_indicators):
+            logger.error(f"Speech recognition failed: {text}")
+            return render_template("error.html", message=f"Speech recognition failed: {text}"), 400
+
+        stage_start = time_module.time()
+        cleaned_text = clean_speech(text, deadline=overall_deadline)
+        logger.info(f"Clean speech completed: duration={time_module.time() - stage_start:.2f}s, chars={len(cleaned_text)}")
+
+        stage_start = time_module.time()
+        complaint = generate_complaint(cleaned_text, complainant_name_telugu, deadline=overall_deadline)
+        logger.info(f"Generate complaint completed: duration={time_module.time() - stage_start:.2f}s, chars={len(complaint)}")
+
+        stage_start = time_module.time()
+        english = translate_to_english(complaint, complainant_name, deadline=overall_deadline)
+        logger.info(f"Translate to English completed: duration={time_module.time() - stage_start:.2f}s, chars={len(english)}")
+
+        stage_start = time_module.time()
+        subject = generate_subject(complaint, deadline=overall_deadline)
+        logger.info(f"Generate subject completed: duration={time_module.time() - stage_start:.2f}s, subject={subject}")
+
+        stage_start = time_module.time()
+        english_subject = translate_subject(subject, deadline=overall_deadline)
+        logger.info(f"Translate subject completed: duration={time_module.time() - stage_start:.2f}s, subject={english_subject}")
+
+        stage_start = time_module.time()
         complaint_id = save_complaint(
             registered_on,
             complainant_name,
@@ -241,12 +289,13 @@ def process():
             complaint,
             english
         )
+        logger.info(f"Save complaint completed: duration={time_module.time() - stage_start:.2f}s, complaint_id={complaint_id}")
 
-        # Create Case Record Folder
-        today = datetime.now()
-        year = today.strftime("%Y")
-        month = today.strftime("%B")
-        date = today.strftime("%d-%m-%Y")
+        # Create Case Record Folder - use IST timezone
+        now_ist_dt = now_ist()
+        year = now_ist_dt.strftime("%Y")
+        month = now_ist_dt.strftime("%B")
+        date = now_ist_dt.strftime("%d-%m-%Y")
 
         case_folder_name = (
             f"C{complaint_id:03d}_"
@@ -254,7 +303,7 @@ def process():
             f"{date}"
         )
 
-        case_folder = Path("case_records", year, month, case_folder_name)
+        case_folder = CASE_RECORDS_DIR / year / month / case_folder_name
         case_folder.mkdir(parents=True, exist_ok=True)
 
         extension = os.path.splitext(filename)[1]
@@ -283,7 +332,7 @@ def process():
             station_name_telugu=station["station_name_telugu"],
             place_telugu=station["place_telugu"],
             district_telugu=station["district_telugu"],
-            current_date=datetime.now().strftime("%d-%m-%Y"),
+            current_date=display_date_now(),
             case_name=case_folder_name
         )
 
@@ -293,7 +342,7 @@ def process():
             subject=english_subject,
             complainant_name=complainant_name,
             phone_number=phone_number,
-            current_date=datetime.now().strftime("%d-%m-%Y"),
+            current_date=display_date_now(),
             station_name=station["station_name"],
             place=station["place"],
             district=station["district"],
@@ -307,18 +356,21 @@ def process():
             try:
                 telugu_pdf = case_folder / "Complaint_Telugu.pdf"
                 generate_telugu_pdf(str(telugu_pdf), complaint_id, telugu_html)
+                logger.info(f"Telugu PDF generated: {telugu_pdf}")
             except Exception as e:
-                print(f"PDF generation failed (non-critical): {e}")
+                logger.error(f"Telugu PDF generation failed (non-critical): {e}")
             try:
                 english_pdf = case_folder / "Complaint_English.pdf"
                 generate_english_pdf(str(english_pdf), complaint_id, english_html)
+                logger.info(f"English PDF generated: {english_pdf}")
             except Exception as e:
-                print(f"PDF generation failed (non-critical): {e}")
+                logger.error(f"English PDF generation failed (non-critical): {e}")
 
         thread = threading.Thread(target=generate_pdfs_in_thread)
         thread.start()
 
-        station = load_station()
+        total_duration = time_module.time() - stage_start
+        logger.info(f"Complaint processing completed: complaint_id={complaint_id}, total_duration={total_duration:.2f}s")
 
         return render_template(
             "result.html",
@@ -334,13 +386,12 @@ def process():
             station_name_telugu=station["station_name_telugu"],
             place_telugu=station["place_telugu"],
             district_telugu=station["district_telugu"],
-            current_date=datetime.now().strftime("%d-%m-%Y"),
+            current_date=display_date_now(),
             case_name=case_folder_name
         )
     except Exception as e:
         import traceback
-        print(f"Processing error: {e}")
-        traceback.print_exc()
+        logger.error(f"Processing error: {e}", exc_info=True)
         return render_template(
             "error.html",
             message=f"Processing error: {str(e)}"
@@ -360,8 +411,8 @@ def view_telugu(complaint_id):
 
     station = load_station()
 
-    # Create Case Name
-    date = datetime.strptime(complaint[1], "%d-%m-%Y %I:%M %p").strftime("%d-%m-%Y")
+    # Create Case Name - use stored timestamp parsed with IST
+    date = display_date_from_stored(complaint[1])
     case_name = (
         f"C{complaint[0]:03d}_"
         f"{complaint[2].replace(' ', '_')}_"
@@ -380,7 +431,7 @@ def view_telugu(complaint_id):
         station_name_telugu=station["station_name_telugu"],
         place_telugu=station["place_telugu"],
         district_telugu=station["district_telugu"],
-        current_date=datetime.now().strftime("%d-%m-%Y"),
+        current_date=display_date_now(),
         complaint_id=complaint_id,
         case_name=case_name
     )
@@ -395,8 +446,8 @@ def view_english(complaint_id):
 
     station = load_station()
 
-    # Create Case Name
-    date = datetime.strptime(complaint[1], "%d-%m-%Y %I:%M %p").strftime("%d-%m-%Y")
+    # Create Case Name - use stored timestamp parsed with IST
+    date = display_date_from_stored(complaint[1])
     case_name = (
         f"C{complaint[0]:03d}_"
         f"{complaint[2].replace(' ', '_')}_"
@@ -409,7 +460,7 @@ def view_english(complaint_id):
         subject=translate_subject(complaint[5]),
         complainant_name=complaint[2],
         phone_number=complaint[4],
-        current_date=datetime.now().strftime("%d-%m-%Y"),
+        current_date=display_date_now(),
         station_name=station["station_name"],
         place=station["place"],
         district=station["district"],
