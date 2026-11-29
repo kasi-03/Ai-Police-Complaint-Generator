@@ -137,8 +137,9 @@ def speech_to_text(audio_path: str) -> str:
             recognizer.adjust_for_ambient_noise(source, duration=0.5)
             audio_data = recognizer.record(source)
 
-        # Use timeout for Google Speech Recognition
-        text = recognizer.recognize_google(audio_data, language="te-IN", request_timeout=GOOGLE_SPEECH_TIMEOUT)
+        # Set operation timeout on the recognizer instance (supported by SpeechRecognition)
+        recognizer.operation_timeout = GOOGLE_SPEECH_TIMEOUT
+        text = recognizer.recognize_google(audio_data, language="te-IN")
         logger.info(f"Google Speech Recognition completed: duration={time.time() - stage_start:.2f}s, chars={len(text)}")
     except sr.UnknownValueError:
         logger.warning("Speech could not be understood")
