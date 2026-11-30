@@ -51,8 +51,13 @@ def save_html_as_pdf(html_content, output_path, max_retries=3):
                     }
                 )
                 browser.close()
-                logger.info(f"PDF generation success: {output_path}, attempt={attempt+1}, duration={time.time() - attempt_start:.2f}s")
-                return  # Success
+
+                # Verify PDF was generated and is not empty
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
+                    logger.info(f"PDF generation success: {output_path}, attempt={attempt+1}, duration={time.time() - attempt_start:.2f}s, size={os.path.getsize(output_path)} bytes")
+                    return  # Success
+                else:
+                    raise ValueError(f"Generated PDF is empty or too small: {output_path}")
 
         except Exception as e:
             last_error = e

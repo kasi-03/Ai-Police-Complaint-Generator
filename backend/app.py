@@ -37,6 +37,7 @@ import logging
 
 from flask import send_file
 from flask import send_from_directory
+from flask import make_response
 
 from pdf_generator import (
     generate_telugu_pdf,
@@ -242,21 +243,12 @@ def process():
         logger.info(f"Overall processing deadline: {OVERALL_PROCESS_DEADLINE}s (covers audio+speech+AI+DB+response)")
 
         stage_start = time_module.time()
-        text = speech_to_text(path)
-        logger.info(f"Speech to text completed: duration={time_module.time() - stage_start:.2f}s, chars={len(text)}")
-
-        # If speech recognition failed or returned error, do not continue
-        error_indicators = [
-            "Audio file not found",
-            "Audio file is empty",
-            "Audio processing failed",
-            "Speech could not be understood",
-            "Speech recognition service error",
-            "Speech recognition error"
-        ]
-        if any(indicator in text for indicator in error_indicators):
-            logger.error(f"Speech recognition failed: {text}")
-            return render_template("error.html", message=f"Speech recognition failed: {text}"), 400
+        try:
+            text = speech_to_text(path)
+            logger.info(f"Speech to text completed: duration={time_module.time() - stage_start:.2f}s, chars={len(text)}")
+        except ValueError as e:
+            logger.error(f"Speech recognition failed: {e}")
+            return render_template("error.html", message=f"Speech recognition failed: {e}"), 400
 
         stage_start = time_module.time()
         cleaned_text = clean_speech(text, deadline=overall_deadline)
@@ -312,7 +304,10 @@ def process():
 
         shutil.copy2(path, str(audio_destination))
 
-        update_audio_path(complaint_id, str(audio_destination).replace("\\", "/"))
+        # Store relative audio path for playback (relative to CASE_RECORDS_DIR)
+        relative_audio_path = str(audio_destination.relative_to(CASE_RECORDS_DIR)).replace("\\", "/")
+        update_audio_path(complaint_id, relative_audio_path)
+        logger.info(f"Updated audio path to relative: {relative_audio_path}")
 
         # Load station configuration before rendering templates
         station = load_station()
@@ -473,17 +468,21 @@ from flask import send_file
 
 @app.route("/case_audio/<path:filepath>")
 def serve_case_audio(filepath):
+    logger = logging.getLogger(__name__)
     # Prevent path traversal
     try:
         resolved_path = (CASE_RECORDS_DIR / filepath).resolve()
         case_records_root = CASE_RECORDS_DIR.resolve()
         # Check if the resolved path is within case_records directory
         if not str(resolved_path).startswith(str(case_records_root)):
+            logger.warning(f"Path traversal attempt: {filepath}")
             return "Audio file not found", 404
-    except Exception:
+    except Exception as e:
+        logger.error(f"Path resolution error for {filepath}: {e}")
         return "Audio file not found", 404
 
     if not resolved_path.exists():
+        logger.warning(f"Audio file not found: {resolved_path}")
         return "Audio file not found", 404
 
     # Guess MIME type based on file extension; ensure audio files serve as audio
@@ -507,7 +506,40 @@ def serve_case_audio(filepath):
         else:
             mime_type = 'application/octet-stream'
 
-    return send_file(resolved_path, mimetype=mime_type, as_attachment=False)
+    # Support Range requests for audio seeking
+    range_header = request.headers.get('Range', None)
+    file_size = resolved_path.stat().st_size
+
+    if range_header:
+        # Parse Range header: bytes=start-end
+        try:
+            range_match = range_header.replace('bytes=', '').split('-')
+            start = int(range_match[0]) if range_match[0] else 0
+            end = int(range_match[1]) if range_match[1] else file_size - 1
+            start = max(0, min(start, file_size - 1))
+            end = max(start, min(end, file_size - 1))
+            length = end - start + 1
+
+            with open(resolved_path, 'rb') as f:
+                f.seek(start)
+                data = f.read(length)
+
+            response = make_response(data)
+            response.status_code = 206  # Partial Content
+            response.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
+            response.headers['Accept-Ranges'] = 'bytes'
+            response.headers['Content-Length'] = str(length)
+            response.headers['Content-Type'] = mime_type
+            return response
+        except (ValueError, IndexError) as e:
+            logger.warning(f"Invalid Range header: {range_header}, error: {e}")
+            # Fall through to full file response
+
+    # Full file response
+    response = make_response(send_file(resolved_path, mimetype=mime_type, as_attachment=False))
+    response.headers['Accept-Ranges'] = 'bytes'
+    response.headers['Content-Length'] = str(file_size)
+    return response
 
 
 @app.route("/health")

@@ -102,19 +102,20 @@ def speech_to_text(audio_path: str) -> str:
     """
     Convert an audio file to Telugu text using Google Speech Recognition.
 
-    Returns the recognized text, or a descriptive error string for known
-    failure modes so callers can respond without exposing internals.
+    Returns the recognized text on success.
+    Raises ValueError with descriptive message on failure so callers
+    can handle errors properly without string matching.
     """
     recognizer = sr.Recognizer()
 
     # 1. Verify the source file exists and is non-empty
     if not audio_path or not os.path.exists(audio_path):
         logger.error("Audio file not found: %s", audio_path)
-        return "Audio file not found."
+        raise ValueError("Audio file not found.")
 
     if os.path.getsize(audio_path) == 0:
         logger.error("Audio file is empty: %s", audio_path)
-        return "Audio file is empty."
+        raise ValueError("Audio file is empty.")
 
     wav_path = audio_path
     converted = False
@@ -128,7 +129,7 @@ def speech_to_text(audio_path: str) -> str:
             logger.info(f"Audio conversion completed: duration={time.time() - stage_start:.2f}s")
         except (ValueError, RuntimeError) as exc:
             logger.error("Audio conversion failed for %s: %s", audio_path, exc)
-            return f"Audio processing failed: {exc}"
+            raise ValueError(f"Audio processing failed: {exc}") from exc
 
     # 3. Run speech recognition on the verified WAV
     stage_start = time.time()
@@ -140,16 +141,22 @@ def speech_to_text(audio_path: str) -> str:
         # Set operation timeout on the recognizer instance (supported by SpeechRecognition)
         recognizer.operation_timeout = GOOGLE_SPEECH_TIMEOUT
         text = recognizer.recognize_google(audio_data, language="te-IN")
+
+        if not text or not text.strip():
+            logger.warning("Speech recognition returned empty transcript")
+            raise ValueError("Speech recognition returned empty transcript")
+
         logger.info(f"Google Speech Recognition completed: duration={time.time() - stage_start:.2f}s, chars={len(text)}")
+        return text
     except sr.UnknownValueError:
         logger.warning("Speech could not be understood")
-        text = "Speech could not be understood"
+        raise ValueError("Speech could not be understood")
     except sr.RequestError as exc:
         logger.error("Google Speech Recognition request error: %s", exc)
-        text = f"Speech recognition service error: {exc}"
+        raise ValueError(f"Speech recognition service error: {exc}") from exc
     except Exception as exc:
         logger.error("Speech recognition error: %s", exc)
-        text = f"Speech recognition error: {exc}"
+        raise ValueError(f"Speech recognition error: {exc}") from exc
     finally:
         # 4. Always clean up temporary converted WAV files
         if converted and wav_path != audio_path:
@@ -157,5 +164,3 @@ def speech_to_text(audio_path: str) -> str:
                 os.remove(wav_path)
             except (OSError, PermissionError):
                 pass
-
-    return text

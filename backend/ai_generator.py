@@ -65,7 +65,7 @@ def _check_deadline(deadline: float, operation: str) -> None:
         raise TimeoutError(f"Overall processing deadline exceeded during {operation}")
 
 
-def call_llm(prompt, max_attempts=1, timeout=30, deadline=None):
+def call_llm(prompt, max_attempts=1, timeout=30, deadline=None, max_tokens=4000):
     """Generate text from an LLM with bounded retries and per-request timeouts.
 
     Uses ONE primary model with at most ONE fallback model.
@@ -75,6 +75,7 @@ def call_llm(prompt, max_attempts=1, timeout=30, deadline=None):
     - Transient errors (rate_limit, connection, timeout): Attempt fallback once
     - Overall deadline enforced for entire complaint pipeline
     - Per-request timeout is min(configured_timeout, remaining_deadline)
+    - max_tokens: Maximum tokens in response to prevent truncation
     """
     import time as time_module
     last_error = None
@@ -101,6 +102,7 @@ def call_llm(prompt, max_attempts=1, timeout=30, deadline=None):
             response = _get_client().chat.completions.create(
                 model=model,
                 temperature=0.2,
+                max_tokens=max_tokens,
                 messages=[
                     {
                         "role": "user",
@@ -187,7 +189,7 @@ Speech:
 
 {text}
 """
-    return call_llm(prompt, deadline=deadline)
+    return call_llm(prompt, deadline=deadline, max_tokens=2000)
 
 
 def generate_complaint(text, complainant_name, deadline=None):
@@ -261,7 +263,7 @@ Speech:
 
 {text}
 """
-    return call_llm(prompt, deadline=deadline)
+    return call_llm(prompt, deadline=deadline, max_tokens=4000)
 
 
 def translate_to_english(text, english_name, deadline=None):
@@ -314,7 +316,7 @@ Telugu Complaint:
 {text}
 """
 
-    return call_llm(prompt, deadline=deadline)
+    return call_llm(prompt, deadline=deadline, max_tokens=4000)
 
 
 def english_to_telugu(text, deadline=None):
@@ -327,7 +329,7 @@ Rules:
 - If the text is a person's name, place name, police station name, road name or location, write it in Telugu script exactly as pronounced.
 - Do NOT translate the meaning of names or locations.
 - Airport -> ఎయిర్‌పోర్ట్
-- Police Station -> పోలీస్ స్టేషన్
+- Police Station -> పోలీస్ স্টేషన్
 - R&B -> ఆర్ అండ్ బి
 - Visakhapatnam -> విశాఖపట్నం
 
@@ -336,7 +338,7 @@ Return only Telugu text.
 {text}
 """
 
-    return call_llm(prompt, deadline=deadline)
+    return call_llm(prompt, deadline=deadline, max_tokens=2000)
 
 
 def generate_subject(text, deadline=None):
@@ -407,7 +409,7 @@ Complaint:
 {text}
 """
 
-    return call_llm(prompt, deadline=deadline)
+    return call_llm(prompt, deadline=deadline, max_tokens=2000)
 
 
 def translate_subject(subject, deadline=None):
@@ -420,7 +422,7 @@ Examples:
 వాహన చోరీ
 Vehicle Theft
 
-సెల్ ఫోన్ పోగొట్టుకోవడం
+సెల్ophone పోగొట్టుకోవడం
 Mobile Phone Lost
 
 సైబర్ మోసం
@@ -446,7 +448,7 @@ Subject:
 {subject}
 """
 
-    return call_llm(prompt, deadline=deadline)
+    return call_llm(prompt, deadline=deadline, max_tokens=500)
 
 
 import re
