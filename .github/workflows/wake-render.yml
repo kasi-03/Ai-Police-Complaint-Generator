@@ -1,0 +1,68 @@
+name: Wake Up Render Backend
+
+on:
+  schedule:
+    # Runs at 09:00 AM IST (03:30 UTC) and 09:00 PM IST (15:30 UTC) daily
+    - cron: "30 3,15 * * *"
+  workflow_dispatch: # Allow manual trigger
+
+jobs:
+  wake-backend:
+    name: Wake Up Render Backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check Render backend health
+        id: health-check
+        run: |
+          HEALTH_URL="https://csp-police-complaint.onrender.com/health"
+          MAX_RETRIES=5
+          RETRY_DELAY=30
+
+          echo "Starting health check for Render backend..."
+          echo "Target URL: $HEALTH_URL"
+          echo "Max retries: $MAX_RETRIES"
+          echo "Retry delay: ${RETRY_DELAY}s"
+          echo ""
+
+          for attempt in $(seq 1 $MAX_RETRIES); do
+            echo "Attempt $attempt of $MAX_RETRIES..."
+
+            # Send GET request with timeout and follow redirects
+            response=$(curl -s -w "\n%{http_code}" --max-time 60 --connect-timeout 30 "$HEALTH_URL" 2>&1)
+            curl_exit_code=$?
+
+            # Extract HTTP status code (last line)
+            http_code=$(echo "$response" | tail -n1)
+            # Extract response body (all lines except last)
+            response_body=$(echo "$response" | head -n -1)
+
+            if [ $curl_exit_code -eq 0 ]; then
+              echo "HTTP Status: $http_code"
+              echo "Response Body: $response_body"
+
+              if [ "$http_code" = "200" ]; then
+                echo ""
+                echo "✅ SUCCESS: Backend is healthy (HTTP 200)"
+                echo "Response: $response_body"
+                exit 0
+              else
+                echo "⚠️  Backend returned HTTP $http_code (expected 200)"
+              fi
+            else
+              echo "❌ Connection failed (curl exit code: $curl_exit_code)"
+              echo "Error: $response_body"
+            fi
+
+            if [ $attempt -lt $MAX_RETRIES ]; then
+              echo "Waiting ${RETRY_DELAY}s before retry..."
+              echo ""
+              sleep $RETRY_DELAY
+            fi
+          done
+
+          echo ""
+          echo "❌ FAILURE: Backend did not become healthy after $MAX_RETRIES attempts"
+          echo "The Render service may be down or taking too long to wake up."
+          exit 1
